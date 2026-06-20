@@ -1,0 +1,46 @@
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\IfFileExists{microtype.sty}{\usepackage{microtype}}{}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, fit, backgrounds, calc}
+
+\setmainfont{Times New Roman}
+\setsansfont{Arial}
+\setmonofont{Menlo}
+\setCJKmainfont{Songti SC}
+\setCJKsansfont{PingFang SC}
+\setCJKmonofont{PingFang SC}
+\XeTeXlinebreaklocale "zh"
+\XeTeXlinebreakskip = 0pt plus 1pt
+
+\newcommand{\method}[1]{\textsc{#1}}
+\newcommand{\memoryaxis}{\emph{memory representation}}
+\newcommand{\injectaxis}{\emph{injection point}}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+\tikzset{
+  memorybox/.style={
+    rounded corners=2pt,
+    draw=cvprblue!70,
+    fill=cvprblue!7,
+    thick,
+    align=center,
+    inner sep=4pt,
+    font=\footnotesize
+  },
+  memoryarrow/.style={
+    -{Latex[length=2mm]},
+    thick,
+    draw=cvprblue!75
+  },
+  tinylabel/.style={
+    font=\scriptsize,
+    align=center,
+    text=cvprblue!80!black
+  }
+}

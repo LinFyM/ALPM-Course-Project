@@ -1,0 +1,8 @@
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{silence}[2026/05/19 minimal local compatibility shim]
+
+% The official CVPR style uses the silence package only to suppress warnings.
+% TinyTeX 2025 may not include it by default, and cross-release tlmgr updates
+% are blocked. These no-op definitions preserve compilation and page layout.
+\newcommand{\WarningFilter}[3][]{}
+\newcommand{\ActivateWarningFilters}[1][]{}

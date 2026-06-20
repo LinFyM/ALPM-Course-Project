@@ -1,0 +1,417 @@
+% CVPR-style deep learning course project report.
+
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[pagenumbers]{cvpr}
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\input{preamble}
+
+\usepackage[unicode,pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\paperID{0000}
+\def\confName{Deep Learning Course Project}
+\def\confYear{2026}
+
+\title{Addressed Latent Fact-Program Memory\\
+for Source-Hidden Factual Recall}
+
+\author{Dai Yuming\\
+Student ID: 202518020428005}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large language models store broad knowledge in parameters, but updating that
+knowledge from raw text is still difficult when the source text must disappear
+at inference time. Retrieval-augmented generation keeps evidence readable and
+updatable, yet it remains text-facing; supervised fine-tuning can change model
+behavior, but answer-token training is not a satisfactory memory mechanism
+when the goal is local, source-grounded, parameter-side knowledge. This course
+project studies an intermediate route called Addressed Latent Fact-Program
+Memory (ALPM). Each memory record stores a small latent soft-prefix program,
+a router selects one slot for a natural question, and the selected program is
+injected into a frozen Qwen decoder without source text, source KV, QA answer
+supervision, or a sealed test set. In a coverage-control multi-QA setting over
+NQ, TriviaQA, WebQuestions, and HotpotQA, source-hidden ALPM improves
+short-answer containment from a same-protocol Base score of $620/1792$ to
+$736/1792$ with a masked route key and $742/1792$ with an unmasked key. A
+cleaner source-derived route reaches $739/1792$. The result supports a
+decoder-facing memory-interface signal, while learned source writers and
+backbone consolidation remain open.
+\end{abstract}
+
+\section{Introduction}
+
+The starting point of this project is a practical question about memory in
+large language models: can new knowledge be written from raw text into a
+durable model-side state, and then used later without showing the original
+source text? This is stronger than the usual question of whether a model can
+answer better after receiving more context. It asks for a path from external
+evidence toward parameterized or parameter-adjacent memory, while avoiding the
+shortcut of answer-token supervised fine-tuning (SFT). In other words, the
+desired system should remember because it has written a usable memory state,
+not because it has been trained to copy a particular QA answer string.
+
+This motivation comes from a tension in existing LLM memory methods. RAG made
+the weakness of static parametric memory clear: a pretrained model contains
+knowledge, but it is hard to update, inspect, or cite; an external index is
+easier to maintain and trace \cite{lewis2020rag}. However, prompt-level RAG is
+still an external text interface. If the retrieved passage is removed, the
+decoder has not necessarily learned anything new. At the other end, model
+editing methods write factual associations into weights
+\cite{meng2022rome,meng2023memit}, but repeated edits raise locality,
+side-effect, and provenance issues. The aim of this report is therefore a
+middle route: local, addressed, source-hidden memory that can affect a frozen
+decoder while remaining separable from global SFT.
+
+The resulting prototype is called \method{ALPM}, short for Addressed Latent
+Fact-Program Memory. ALPM stores facts as small continuous soft-prefix
+programs rather than raw text chunks or a single global LoRA delta. At
+inference time, a natural question is embedded by a router, one memory slot is
+selected, and the selected latent program is prepended to the frozen Qwen
+decoder as invisible embeddings. The decoder receives only the question as
+text. This is not RAG, because source text is not appended to the prompt. It
+is also not a completed parameter-memory system, because the positive result
+still uses virtual prefix states rather than merged backbone parameters.
+
+The project makes four contributions. First, it formulates a course-scale
+testbed for source-hidden LLM memory under explicit no-SFT and no-source-text
+contracts. Second, it implements a reproducible ALPM pipeline with
+coverage-first data construction, BGE routing, source-hidden generation,
+source-visible teacher controls, and audit scripts. Third, it obtains a
+material multi-QA gain: $739$--$742/1792$ versus Base $620/1792$ under a
+coverage-control setting. Fourth, it separates what the current evidence
+supports from what remains unsolved: addressed latent fact programs help a
+frozen decoder, but question-independent raw-Wiki writing and backbone
+consolidation are still open.
+
+\noindent\textbf{Code availability.}
+The course-facing public repository for the code package is
+\url{https://github.com/LinFyM/ALPM-Course-Project}. The prepared package
+contains the cleaned report source, ALPM code subset, and reproducibility notes
+without model weights, datasets, checkpoints, caches, or private paths.
+
+\section{Related Work}
+
+\noindent\textbf{Memory-augmented neural networks.}
+Early neural memory systems such as Neural Turing Machines, Memory Networks,
+and Differentiable Neural Computers showed that differentiable models can
+learn to read and write external memory structures
+\cite{graves2014ntm,sukhbaatar2015memnet,graves2016dnc}. These models make
+memory an explicit computation component, but they were not designed for
+modern pretrained LLMs with large fixed backbones. ALPM borrows the idea of an
+addressable memory substrate, while testing whether a frozen decoder can use a
+small latent program as a memory state.
+
+\noindent\textbf{Text-level retrieval memory.}
+RAG combines a pretrained generator with a dense Wikipedia index and shows
+that non-parametric memory is valuable for knowledge-intensive tasks
+\cite{lewis2020rag}. DPR provides a practical dense retrieval backbone for
+open-domain QA \cite{karpukhin2020dpr}. FiD lets a decoder aggregate many
+retrieved passages \cite{izacard2021fid}, and RETRO injects retrieved chunks
+through cross-attention at scale \cite{borgeaud2021retro}. These systems are
+strong because their memory is readable and easily updated. Their limitation,
+for the present project, is that the memory remains text-facing: the decoder
+must consume retrieved text at inference time.
+
+\noindent\textbf{Representation and datastore memory.}
+kNN-LM stores hidden representations in a datastore and interpolates nearest
+neighbor distributions with the base language model \cite{khandelwal2020knnlm}.
+Memorizing Transformers place approximate nearest-neighbor memory inside
+Transformer inference \cite{wu2022memorizing}. MLP Memory distills retriever
+behavior into an MLP memory module \cite{wei2026mlpmemory}. These approaches
+move memory closer to model representations, but selection is often
+non-differentiable, memory entries are less interpretable than text, and
+nearest-neighbor similarity may not match usefulness for generation.
+
+\noindent\textbf{Decoder-facing neural memory and editing.}
+Architectural memory methods modify how Transformers carry information across
+segments or layers. Transformer-XL uses recurrence beyond a fixed context
+\cite{dai2019transformerxl}; LongMem, MemoryLLM, M+, Titans, and Memory
+Layers push toward latent or neural memory states that interact with decoder
+computation
+\cite{wang2023longmem,wang2024memoryllm,wang2025mplus,behrouz2025titans,berges2024memorylayers}.
+Parameter editing methods such as ROME and MEMIT write new factual
+associations into model weights \cite{meng2022rome,meng2023memit}, while
+SHINE maps context to LoRA adapters \cite{liu2026shine}. ALPM is closest in
+spirit to decoder-facing neural memory: it keeps memory modular and addressed,
+but injects memory inside generation rather than only as prompt text.
+
+\section{Problem Formulation}
+
+The target behavior can be described by four constraints. First,
+\emph{source-hidden inference}: after memory construction, generation should
+not receive source passages, source-side KV caches, or teacher traces. Second,
+\emph{no answer-token SFT}: the main memory interface should not learn by
+cross-entropy on QA answer strings. Third, \emph{local addressability}: a
+single fact should be stored and selected as an identifiable memory slot rather
+than blended into a global update. Fourth, \emph{future consolidatability}: a
+useful memory state should provide evidence for eventual backbone-side
+consolidation, even if the current prototype has not solved that step.
+
+This formulation deliberately differs from both retrieval and ordinary
+fine-tuning. A retriever may find relevant evidence, but the model still reads
+text at inference time. SFT may increase benchmark scores, but it entangles
+memory with the answer distribution and does not expose a fact-local memory
+object. ALPM instead asks whether a small addressed latent program can carry
+enough information for a frozen decoder to change its factual behavior.
+
+\section{Method}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/alpm_academic.png}
+  \caption{Conceptual ALPM pipeline. Raw source windows are converted into
+  addressed memory slots; a natural-question router selects one latent
+  fact-program slot; the selected K8 soft-prefix program is injected as
+  invisible embeddings into a frozen Qwen decoder; generation is audited by
+  short-answer containment. Exact contracts are enforced outside the image:
+  no source text, no source KV, and no QA-answer CE/SFT at memory-on-decode
+  time.}
+  \label{fig:alpm_pipeline}
+\end{figure*}
+
+ALPM represents each fact slot by $K$ continuous vectors in the Qwen embedding
+space. In the current prototype $K=8$. Let $z_i \in \mathbb{R}^{K \times H}$
+be the latent program for slot $i$, where $H$ is the hidden size of the frozen
+Qwen backbone. For a question $q$, a router returns candidate slots and
+scores. The main report setting uses hard top-1 routing:
+\[
+  i^\star = \arg\max_i s(q, k_i),
+\]
+where $k_i$ is the memory key text used by the BGE bi-encoder. The selected
+prefix $z_{i^\star}$ is concatenated with the normal token embeddings of the
+question, and greedy generation proceeds with the frozen Qwen model. Figure
+\ref{fig:alpm_pipeline} illustrates this pipeline.
+
+\noindent\textbf{Slot construction.}
+The slot bank contains $10{,}000$ Wiki-derived facts. Because the goal of this
+course project is a fast interface stress test rather than a final autonomous
+writer, the bank is built in a coverage-control way. The builder first selects
+source spans whose text overlaps gold answers for the formal QA rows, then
+adds answer-target fallback slots, and finally random-fills the bank with
+retrieved QA-train spans. This makes the result useful for testing whether a
+latent memory interface can affect decoding, but it is not strict
+question-independent raw-Wiki-only evidence.
+
+\noindent\textbf{Value initialization and writer probes.}
+The strongest control initializes each slot's latent prefix from token
+embeddings of the target span. A stricter source-derived diagnostic extracts
+the missing gap from an unmasked raw source window and initializes the prefix
+from that extracted text. The latter does not read the \texttt{target\_text}
+field for the prefix value or route key, but it is still rule-based and
+coverage-control. Learned source writers are also tested, but they remain
+negative in the current evidence.
+
+\noindent\textbf{Routing.}
+The router uses BGE embeddings to rank memory keys for each natural question.
+The conservative route masks the target span in the key. The strongest route
+uses unmasked fact text, and the cleanest source-derived route uses source
+context or rule-extracted source gaps. True-slot and oracle routes are used
+only as diagnostics.
+
+\section{Experimental Setup}
+
+\noindent\textbf{Backbone and tasks.}
+All reported memory-on runs use Qwen3-4B-Instruct-2507 as the frozen decoder.
+The multi-QA gate contains four datasets: NQ512, TriviaQA512, WebQuestions512,
+and HotpotQA256, for a total of $1792$ rows. The primary metric is normalized
+short-answer containment: a generated answer counts as a hit if it contains a
+normalized gold alias. This metric is intentionally simple and conservative
+for a course report, and it is paired with output-health audits to avoid
+mistaking empty or degenerate outputs for success.
+
+\noindent\textbf{Controls.}
+The same-protocol Base is Qwen question-only generation without memory. A
+source-visible true-source teacher provides an upper bound but is not a
+memory result. Writer and merge variants are included as diagnostics to
+understand which part of the system remains unsolved.
+
+\begin{table}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \caption{Coverage-control data summary. Direct coverage means that a source
+  span containing a gold answer alias was found for the QA row.}
+  \label{tab:coverage}
+  \begin{tabular}{lrrr}
+    \toprule
+    Dataset & Rows & Direct coverage & True slot in top-k \\
+    \midrule
+    NQ & 512 & 509 & 431 \\
+    TriviaQA & 512 & 360 & 306 \\
+    WebQuestions & 512 & 283 & 64 \\
+    HotpotQA & 256 & 128 & 118 \\
+    \midrule
+    Total & 1792 & 1280 & 919 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\noindent\textbf{Coverage.}
+Table~\ref{tab:coverage} shows the structure of the slot bank. Direct
+answer-overlap coverage is high for NQ, moderate for TriviaQA, and much weaker
+for WebQuestions and HotpotQA. This matters because ALPM cannot help much when
+no useful source fact is present or when the router cannot select the right
+slot.
+
+\section{Results}
+
+\begin{table*}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \caption{Main multi-QA results. ALPM memory-on rows are source-hidden at
+  decode. The source-visible teacher is an upper bound, not the main memory
+  claim.}
+  \label{tab:main_results}
+  \begin{tabularx}{\textwidth}{l C{2.0cm} C{2.0cm} Y}
+    \toprule
+    Condition & Source visible & Hits & Interpretation \\
+    \midrule
+    Base Qwen question-only & No & 620 / 1792 & Same-protocol baseline \\
+    ALPM K8, masked BGE key & No & 736 / 1792 & Conservative source-hidden anchor \\
+    ALPM K8 + tiny value tune & No & 737 / 1792 & Flat ablation, not a new claim \\
+    ALPM K8, unmasked BGE key & No & 742 / 1792 & Strongest variant, weaker audit boundary \\
+    Source-derived ALPM, source-context route & No & 739 / 1792 & Strongest clean source-derived result \\
+    Learned source-text writer & No & 607 / 1792 & Negative versus Base \\
+    Learned Qwen-hidden source writer & No & 600 / 1792 & Negative versus Base \\
+    True-source visible teacher & Yes & 1016 / 1792 & Upper bound only \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+Table~\ref{tab:main_results} gives the headline result. The conservative
+masked ALPM run improves over Base by $116$ hits. The strongest unmasked route
+reaches $742/1792$, a $122$-hit improvement. The clean source-derived
+source-context route reaches $739/1792$. These gains are large enough to rule
+out a simple ``memory has no effect'' explanation. At the same time, the
+result remains far below the source-visible teacher at $1016/1792$, which
+shows that addressing, coverage, and value writing still leave substantial
+headroom.
+
+\begin{table}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \caption{Dataset-level breakdown for the conservative masked ALPM result.}
+  \label{tab:dataset_breakdown}
+  \begin{tabular}{lrrrr}
+    \toprule
+    Dataset & Rows & Base & ALPM & Net \\
+    \midrule
+    NQ & 512 & 146 & 194 & +48 \\
+    TriviaQA & 512 & 243 & 300 & +57 \\
+    WebQuestions & 512 & 184 & 186 & +2 \\
+    HotpotQA & 256 & 47 & 56 & +9 \\
+    \midrule
+    Total & 1792 & 620 & 736 & +116 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\noindent\textbf{Dataset and coverage effects.}
+The dataset breakdown in Table~\ref{tab:dataset_breakdown} explains where the
+gain comes from. NQ and TriviaQA benefit most, matching their stronger source
+coverage and route recall. WebQuestions and HotpotQA improve less, which is
+consistent with weaker coverage and harder natural-question addressing. With
+masked ALPM, rows where the BGE route selects the true slot hit $416/817$
+times ($50.9\%$). Rows where the selected slot is not true hit only $320/975$
+($32.8\%$). Direct answer-overlap rows hit $605/1280$, while unknown or
+uncovered rows hit only $80/403$. Thus, the remaining gap decomposes into
+coverage, addressing, and value geometry rather than a single failure mode.
+
+\noindent\textbf{Writer diagnostics.}
+Replacing target-span initialization with simple source-cue or source-mean
+initialization is negative, scoring $603$--$607/1792$ or $596/1792$. A
+rule-based writer-source gap initializer is much stronger, reaching
+$711/1792$, and a small fp32 value-tune reaches $716/1792$. Copying token
+positions from the rule-extracted source gap nearly matches the target-init
+true-slot oracle and reaches $737/1792$ with a clean route. However, learned
+source-text writers remain negative: a chunk writer scores $607/1792$, and a
+frozen-Qwen-hidden writer scores $600/1792$. The current project therefore has
+a useful source-derived diagnostic, not a solved autonomous writer.
+
+\noindent\textbf{Output health and consolidation.}
+The ALPM gain is not caused by obvious degenerate output behavior. Base has
+$0/1792$ empty outputs, $1/1792$ refusal-like output, and $11/1792$
+repetition flags. Masked ALPM has $0$ empty outputs, $0$ refusal-like outputs,
+and $15/1792$ repetition flags, with mean whitespace-token length $7.438$
+versus Base $7.203$. Consolidation remains negative: on the odd-dev split,
+the source-context ALPM teacher reaches $371/896$, but output adapters score
+$298$--$305/896$, and a module-level LoRA delta merge over Qwen layers
+$32,35$ and $q\_proj/o\_proj$ reaches only $307/896$, one hit above the
+same-split Base $306/896$.
+
+\section{Discussion}
+
+\noindent\textbf{Why this is about LLM memory.}
+The main result changes the project diagnosis. Earlier failures with
+hidden-to-vocab memory, Delta-h residuals, static routed deltas, and direct
+global LoRA left open the possibility that source-hidden memory simply could
+not affect factual QA. ALPM shows that this pessimistic conclusion is too
+strong. A selected latent fact program can materially change source-hidden
+decoding across a multi-dataset QA gate. This is exactly the memory behavior
+the project is looking for: not retrieved text in the prompt, and not
+answer-token SFT, but a model-side latent state that changes the decoder's
+factual behavior.
+
+\noindent\textbf{What is still missing.}
+The more precise conclusion is that the interface works under controlled
+coverage, while writing and consolidation remain hard. The target-initialized
+state proves that Qwen can use the selected latent prefix as a fact program.
+The source-gap token-position diagnostic shows that raw source text can
+recover much of this value signal without directly reading the stored
+\texttt{target\_text} field. But learned source writers fail, so the system
+does not yet know how to turn arbitrary raw Wiki windows into reliable latent
+programs.
+
+\noindent\textbf{Why merge failure matters.}
+The merge failures are informative rather than merely disappointing. If ALPM
+were only adding a vocabulary bias toward a short answer, matching teacher
+logits with output adapters should have preserved many more teacher-only hits.
+Instead, the adapter loses most rows where ALPM helps. This suggests that
+useful memory behavior is tied to autoregressive interaction between the
+selected prefix and the prompt, not just to a single-step answer boost.
+
+\section{Limitations}
+
+The first limitation is the coverage-control setting. Formal QA rows and
+answer aliases are used offline to construct a source bank with high answer
+coverage. This is acceptable as an interface stress test, but it is not strict
+question-independent raw-Wiki learning. A stronger claim needs a writer
+trained on raw Wiki windows without evaluation-question coverage selection.
+
+The second limitation is value construction. Target-token initialization is a
+strong control but gives the memory value direct access to the answer span.
+The source-gap diagnostic is cleaner but still rule-extracted from a
+masked-span construction. The failed learned writers show that a real
+amortized source writer is still open.
+
+The third limitation is consolidation. The current memory is a soft-prefix
+state, not merged backbone knowledge. Output adapters and module LoRA deltas
+do not preserve the memory-on teacher. Future work should distill selected
+ALPM trajectories through richer token- and layer-level interfaces, while
+preserving slot locality and avoiding answer-copy SFT.
+
+\section{Conclusion}
+
+This course project implements and analyzes ALPM, an addressed latent
+fact-program memory prototype for source-hidden factual recall. In a
+coverage-control setting, ALPM improves a frozen Qwen decoder from $620/1792$
+to $739$--$742/1792$ without exposing source text at decode time and without
+QA-answer SFT for the main memory result. The result is a meaningful
+decoder-facing memory-interface signal and a useful bridge between RAG-style
+external memory and parameter-side LLM memory. At the same time, the project
+is not a finished memory-writing system. The remaining research problems are
+clear: learn a question-independent raw-source writer, improve
+natural-question addressing, and consolidate useful memory-on behavior into
+backbone-side parameters without losing locality or provenance.
+
+{\small
+\bibliographystyle{ieeenat_fullname}
+\bibliography{main}
+}
+
+\end{document}

@@ -1,0 +1,239 @@
+% CVPR-style deep learning course project report, Chinese check version.
+
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[pagenumbers]{cvpr}
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\input{preamble}
+
+\usepackage[unicode,pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\paperID{0000}
+\def\confName{Deep Learning Course Project}
+\def\confYear{2026}
+\renewcommand{\abstractname}{摘要}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+\renewcommand{\refname}{参考文献}
+
+\title{面向源文本隐藏事实召回的\\
+地址化潜在事实程序记忆}
+
+\author{戴玉鸣\\
+学号：202518020428005}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+大语言模型可以在参数中存储大量知识，但当推理时必须隐藏原始源文本时，如何从原始文本更新这些知识仍然困难。检索增强生成保留了可读、可更新的证据，但它本质上仍是 text-facing memory；监督微调可以改变模型行为，但当目标是局部、源文本支撑、参数侧知识时，基于答案 token 的训练并不是令人满意的记忆机制。本文研究一种中间路线：地址化潜在事实程序记忆（Addressed Latent Fact-Program Memory, ALPM）。每条记忆保存一个小型 latent soft-prefix 程序，路由器为自然问题选择一个 slot，选中程序以不可见 embedding 形式注入冻结 Qwen decoder。该过程不在 memory-on 解码时提供源文本、source KV 或 QA answer supervision。 在 NQ、TriviaQA、WebQuestions 和 HotpotQA 组成的 coverage-control 多问答设置中，source-hidden ALPM 将 same-protocol Base 的短答案 containment 从 $620/1792$ 提升到 masked route 的 $736/1792$ 和 unmasked route 的 $742/1792$；更干净的 source-derived route 达到 $739/1792$。结果支持 decoder-facing memory-interface 信号，但 learned source writer 与 backbone consolidation 仍未解决。
+\end{abstract}
+
+\section{引言}
+
+本项目的出发点是一个关于大语言模型记忆的实际问题：能否把新知识从原始文本写入一种持久的模型侧状态，并在之后不展示原始源文本的情况下使用它？这比“给模型更多上下文能否答得更好”更强。它要求从外部证据走向参数化或参数邻近记忆，同时避免 answer-token supervised fine-tuning (SFT) 这一捷径。换言之，理想系统应该因为写入了可用的记忆状态而记住事实，而不是因为被训练去复制某个 QA 答案字符串。
+
+这一动机来自现有 LLM 记忆方法的张力。RAG 暴露了静态参数记忆的弱点：预训练模型含有知识，但难以更新、检查和引用；外部索引更容易维护和追踪~\cite{lewis2020rag}。但是 prompt-level RAG 仍然是外部文本接口。如果检索段落被移除，decoder 并不一定学到了新知识。另一端的模型编辑方法可以把事实关联写入权重~\cite{meng2022rome,meng2023memit}，但连续编辑会带来局部性、副作用和 provenance 问题。因此本文探索一个中间路线：局部、可寻址、source-hidden，并且能够影响冻结 decoder 的记忆状态。
+
+本文原型称为 \method{ALPM}，即 Addressed Latent Fact-Program Memory。ALPM 不把事实保存为原始文本块，也不把所有事实压成单个全局 LoRA delta，而是把事实保存为小型连续 soft-prefix 程序。推理时，自然问题先经过路由器选择一个记忆 slot，随后该 latent program 作为不可见 embedding prefix 注入冻结 Qwen decoder。decoder 文本输入中只有问题本身。因此它不是 RAG，因为源文本没有被加入 prompt；它也还不是完成的参数记忆系统，因为正结果仍依赖 virtual prefix state，而不是已经合并进 backbone 参数。
+
+本文贡献有四点。第一，构造了一个课程规模的 source-hidden LLM memory 测试床，并明确约束 no-SFT 和 no-source-text。第二，实现了可复现的 ALPM pipeline，包括 coverage-first 数据构建、BGE 路由、source-hidden generation、source-visible teacher controls 和审计脚本。第三，在 coverage-control 设置下取得实质多数据集 QA 提升：$739$--$742/1792$ 对比 Base $620/1792$。第四，明确区分当前证据支持什么和未解决什么：addressed latent fact programs 可以帮助冻结 decoder，但 question-independent raw-Wiki writing 与 backbone consolidation 仍然开放。
+
+\noindent\textbf{代码可用性。}
+课程展示用公开仓库为 \url{https://github.com/LinFyM/ALPM-Course-Project}。准备好的代码包包含清理后的报告源文件、ALPM 代码子集和复现说明，不包含模型权重、数据集、checkpoint、cache 或私有路径。
+
+\section{相关工作}
+
+\noindent\textbf{记忆增强神经网络。}
+早期神经记忆系统，如 Neural Turing Machines、Memory Networks 和 Differentiable Neural Computers，证明了可微模型可以学习读写外部记忆结构~\cite{graves2014ntm,sukhbaatar2015memnet,graves2016dnc}。这些方法把记忆作为显式计算组件，但它们并不是为现代大规模冻结 LLM backbone 设计的。ALPM 借鉴了可寻址记忆基底这一思想，并检验冻结 decoder 能否使用小型 latent program 作为记忆状态。
+
+\noindent\textbf{文本级检索记忆。}
+RAG 将预训练生成模型与 dense Wikipedia index 结合，说明非参数记忆对知识密集任务有价值~\cite{lewis2020rag}。DPR 为开放域问答提供了实用的 dense retrieval backbone~\cite{karpukhin2020dpr}。FiD 让 decoder 聚合多篇检索 passages~\cite{izacard2021fid}，RETRO 则通过 cross-attention 注入大规模检索 chunks~\cite{borgeaud2021retro}。这类系统的优势是记忆可读且易更新；对本文问题而言，它们的局限是记忆仍然 text-facing，即 decoder 推理时必须消费检索文本。
+
+\noindent\textbf{表示与 datastore 记忆。}
+kNN-LM 在 datastore 中保存 hidden representations，并将近邻分布与 base LM 分布插值~\cite{khandelwal2020knnlm}。Memorizing Transformers 在 Transformer 推理内部放入近似最近邻记忆~\cite{wu2022memorizing}。MLP Memory 将 retriever 行为蒸馏进 MLP memory module~\cite{wei2026mlpmemory}。这些方法把记忆推向模型表示空间，但选择过程常常不可微，记忆条目不如文本可解释，且最近邻相似度未必等价于生成有用性。
+
+\noindent\textbf{Decoder-facing neural memory 与模型编辑。}
+结构化记忆方法直接改变 Transformer 在跨段或层间携带信息的方式。Transformer-XL 通过 recurrence 超越固定上下文~\cite{dai2019transformerxl}；LongMem、MemoryLLM、M+、Titans 和 Memory Layers 都推动 latent 或 neural memory state 与 decoder computation 交互~\cite{wang2023longmem,wang2024memoryllm,wang2025mplus,behrouz2025titans,berges2024memorylayers}。ROME、MEMIT 等参数编辑方法把新事实关联写入权重~\cite{meng2022rome,meng2023memit}，SHINE 则将上下文映射为 LoRA adapters~\cite{liu2026shine}。ALPM 在精神上最接近 decoder-facing neural memory：它保持记忆模块化和可寻址，但让记忆在生成内部发挥作用，而不是只作为 prompt 文本。
+
+\section{问题定义}
+
+目标行为可以由四个约束描述。第一，\emph{source-hidden inference}：记忆构造完成后，generation 不应接收 source passages、source-side KV caches 或 teacher traces。第二，\emph{no answer-token SFT}：主记忆接口不应通过 QA answer strings 的 cross-entropy 学习。第三，\emph{local addressability}：单个事实应该作为可识别的 memory slot 被存储和选择，而不是被揉进全局更新。第四，\emph{future consolidatability}：有用记忆状态应为未来的 backbone-side consolidation 提供证据，即使当前原型尚未解决这一步。
+
+这一定义刻意区别于 retrieval 和普通 fine-tuning。Retriever 可以找到相关证据，但模型推理时仍要读取文本；SFT 可以提高 benchmark 分数，但它把记忆与答案分布纠缠在一起，也不提供 fact-local memory object。ALPM 问的是：一个小型 addressed latent program 是否能携带足够信息，使冻结 decoder 改变事实性行为。
+
+\section{方法}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/alpm_academic.png}
+  \caption{ALPM 概念流程。Raw source windows 被转换为 addressed memory slots；自然问题路由器选择一个 latent fact-program slot；选中的 K8 soft-prefix program 作为不可见 embedding 注入冻结 Qwen decoder；generation 用短答案 containment 审计。图外严格约束为：memory-on decode 时无源文本、无 source KV、无 QA-answer CE/SFT。}
+  \label{fig:alpm_pipeline_zh}
+\end{figure*}
+
+ALPM 将每个事实表示为一个可寻址 key-value memory item：
+\[
+  \mathcal{M}=\{(k_i,z_i)\}_{i=1}^{N}, \qquad
+  z_i \in \mathbb{R}^{K \times H}, \quad K=8,
+\]
+其中 $k_i$ 是文本路由 key，$z_i$ 是 latent soft-prefix program，$H$ 是冻结 Qwen 的 hidden size。给定问题 $q$，BGE 编码器 $f_q$ 与 $f_k$ 用归一化内积为每个 slot 打分：
+\[
+  s(q,k_i)=
+  \left\langle
+  \frac{f_q(q)}{\|f_q(q)\|_2},
+  \frac{f_k(k_i)}{\|f_k(k_i)\|_2}
+  \right\rangle,
+  \qquad
+  i^\star=\arg\max_i s(q,k_i).
+\]
+选中的 prefix 被注入到正常问题 embedding 之前：
+\[
+  X(q,\mathcal{M})=
+  [\,z_{i^\star}; E_\theta(q_1),\ldots,E_\theta(q_m)\,],
+\]
+随后使用冻结 decoder 分布生成：
+\[
+  p_\theta(y_t \mid y_{<t},q,\mathcal{M})
+  =
+  p_\theta(y_t \mid y_{<t},X(q,\mathcal{M})),
+  \qquad \theta\ \text{frozen}.
+\]
+这些公式强调了关键边界：decoder 看到的是选中的 latent prefix 和问题 embedding，而不是原始 source passage。
+
+\noindent\textbf{Slot 构造。}
+slot bank 包含 $10{,}000$ 条 Wiki-derived facts。由于本课程项目目标是快速压力测试 latent memory interface，而不是宣称完成 autonomous writer，bank 采用 coverage-control 构造：先选择 source text 与 formal QA gold answers 重叠的 source spans，再加入 answer-target fallback slots，最后用 retrieved QA-train spans 随机填充。这样可以测试 latent memory 是否影响 decoding，但不是严格的 question-independent raw-Wiki-only 证据。
+
+\noindent\textbf{Value initialization 与 writer probes。}
+最强 control 从 target span 的 token embeddings 初始化每个 slot 的 latent prefix。更严格的 source-derived diagnostic 从 unmasked raw source window 中抽取 missing gap，再用该文本初始化 prefix；它不读取 \texttt{target\_text} 字段作为 prefix value 或 route key，但仍是 rule-based coverage-control。本文也测试了 learned source writers，但当前证据中它们仍为负结果。
+
+\noindent\textbf{Routing。}
+路由器使用 BGE embeddings 对每个自然问题的 memory keys 排序。保守 route 在 key 中 mask target span；最强 route 使用 unmasked fact text；最干净的 source-derived route 使用 source context 或 rule-extracted source gaps。True-slot 与 oracle routes 仅作为诊断。
+
+\section{实验设置}
+
+\noindent\textbf{Backbone 与任务。}
+所有 memory-on 实验使用 Qwen3-4B-Instruct-2507 作为冻结 decoder。多问答 gate 包括 NQ512、TriviaQA512、WebQuestions512 和 HotpotQA256，共 $1792$ 行。主指标是归一化短答案 containment：如果生成答案包含任一 gold alias，则记为命中。该指标对课程报告而言简单且保守，并与 output-health audits 配合，避免把空输出或退化输出误认为成功。
+给定 gold alias set $A(q)$ 和生成答案 $\hat{y}$，报告分数定义为
+\[
+\begin{aligned}
+  \mathrm{hit}(q,\hat{y})=
+  \mathbf{1}\{ \exists a\in A(q)\ \text{s.t.}\
+  \mathrm{norm}(a) \sqsubseteq \mathrm{norm}(\hat{y}) \},\\
+  \mathrm{Score}(\mathcal{D})=
+  \frac{1}{|\mathcal{D}|}\sum_{(q,A)\in\mathcal{D}}
+  \mathrm{hit}(q,\hat{y}_q).
+\end{aligned}
+\]
+所有增益均按同一 decode protocol 计算
+$\Delta=\mathrm{Score}_{\mathrm{ALPM}}-\mathrm{Score}_{\mathrm{Base}}$。
+
+\noindent\textbf{Controls。}
+same-protocol Base 是不带记忆的 Qwen question-only generation。source-visible true-source teacher 只提供上界，不是 memory result。Writer 和 merge variants 作为诊断，用来定位系统尚未解决的部分。
+
+\begin{table}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \caption{Coverage-control 数据概况。Direct coverage 表示该 QA row 找到了包含 gold answer alias 的 source span。}
+  \label{tab:coverage}
+  \begin{tabular}{lrrr}
+    \toprule
+    数据集 & 行数 & Direct coverage & True slot in top-k \\
+    \midrule
+    NQ & 512 & 509 & 431 \\
+    TriviaQA & 512 & 360 & 306 \\
+    WebQuestions & 512 & 283 & 64 \\
+    HotpotQA & 256 & 128 & 118 \\
+    \midrule
+    Total & 1792 & 1280 & 919 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\noindent\textbf{Coverage。}
+表~\ref{tab:coverage} 展示 slot bank 的结构。Direct answer-overlap coverage 在 NQ 上很高，在 TriviaQA 上中等，在 WebQuestions 和 HotpotQA 上明显较弱。这很重要：当没有有用 source fact 或路由无法选择正确 slot 时，ALPM 很难发挥作用。
+
+\section{结果}
+
+\begin{table*}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \caption{多问答主结果。ALPM memory-on 行均为 source-hidden decode。Source-visible teacher 是上界，不是主 memory claim。}
+  \label{tab:main_results}
+  \begin{tabularx}{\textwidth}{l C{2.0cm} C{2.0cm} Y}
+    \toprule
+    条件 & 源文本可见 & 命中数 & 解释 \\
+    \midrule
+    Base Qwen question-only & 否 & 620 / 1792 & 同协议基线 \\
+    ALPM K8, masked BGE key & 否 & 736 / 1792 & 保守 source-hidden anchor \\
+    ALPM K8 + tiny value tune & 否 & 737 / 1792 & 持平消融，不作新主张 \\
+    ALPM K8, unmasked BGE key & 否 & 742 / 1792 & 最强变体，审计边界较弱 \\
+    Source-derived ALPM, source-context route & 否 & 739 / 1792 & 最强干净 source-derived 结果 \\
+    Learned source-text writer & 否 & 607 / 1792 & 低于 Base 的负结果 \\
+    Learned Qwen-hidden source writer & 否 & 600 / 1792 & 低于 Base 的负结果 \\
+    True-source visible teacher & 是 & 1016 / 1792 & 仅作为上界 \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+表~\ref{tab:main_results} 是核心结果。保守 masked ALPM 比 Base 多 $116$ 个命中；最强 unmasked route 达到 $742/1792$，比 Base 多 $122$ 个命中；clean source-derived source-context route 达到 $739/1792$。这些提升足以排除“memory has no effect”的简单解释。同时，它们仍显著低于 source-visible teacher 的 $1016/1792$，说明 addressing、coverage 和 value writing 都还有较大空间。
+
+\begin{table}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \caption{保守 masked ALPM 的数据集分解。}
+  \label{tab:dataset_breakdown}
+  \begin{tabular}{lrrrr}
+    \toprule
+    数据集 & 行数 & Base & ALPM & 增量 \\
+    \midrule
+    NQ & 512 & 146 & 194 & +48 \\
+    TriviaQA & 512 & 243 & 300 & +57 \\
+    WebQuestions & 512 & 184 & 186 & +2 \\
+    HotpotQA & 256 & 47 & 56 & +9 \\
+    \midrule
+    Total & 1792 & 620 & 736 & +116 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\noindent\textbf{Dataset and coverage effects。}
+表~\ref{tab:dataset_breakdown} 说明收益主要来自 NQ 和 TriviaQA，这与它们更强的 source coverage 与 route recall 一致。WebQuestions 与 HotpotQA 提升较小，符合较弱 coverage 和更难自然问题寻址的情况。对于 masked ALPM，BGE route 选中 true slot 的 rows 命中 $416/817$（$50.9\%$）；未选中 true slot 的 rows 仅命中 $320/975$（$32.8\%$）。Direct answer-overlap rows 命中 $605/1280$，而 unknown 或 uncovered rows 只有 $80/403$。因此剩余差距可以分解为 coverage、addressing 和 value geometry，而不是单一失败模式。
+
+\noindent\textbf{Writer diagnostics。}
+用简单 source-cue 或 source-mean 替代 target-span initialization 是负结果，分别为 $603$--$607/1792$ 或 $596/1792$。规则化 writer-source gap initializer 更强，达到 $711/1792$；小型 fp32 value-tune 达到 $716/1792$。从 rule-extracted source gap 复制 token positions 几乎匹配 target-init true-slot oracle，并在 clean route 下达到 $737/1792$。但是 learned source-text writers 仍然为负：chunk writer 为 $607/1792$，frozen-Qwen-hidden writer 为 $600/1792$。因此当前项目有有价值的 source-derived diagnostic，但还没有解决 autonomous writer。
+
+\noindent\textbf{Output health and consolidation。}
+ALPM 提升不是明显退化输出造成的。Base 有 $0/1792$ empty outputs、$1/1792$ refusal-like output 和 $11/1792$ repetition flags；masked ALPM 有 $0$ empty outputs、$0$ refusal-like outputs 和 $15/1792$ repetition flags，平均 whitespace-token length 为 $7.438$，接近 Base 的 $7.203$。Consolidation 仍为负：在 odd-dev split 上，source-context ALPM teacher 达到 $371/896$，但 output adapters 只有 $298$--$305/896$；Qwen layers $32,35$ 的 $q\_proj/o\_proj$ module-level LoRA delta merge 仅为 $307/896$，只比 same-split Base $306/896$ 多一个命中。
+
+\section{讨论}
+
+\noindent\textbf{为什么这是 LLM memory 问题。}
+主结果改变了项目诊断。此前 hidden-to-vocab memory、Delta-h residuals、static routed deltas 和 direct global LoRA 的失败，仍可能让人怀疑 source-hidden memory 根本无法影响 factual QA。ALPM 表明这个悲观结论过强：选中的 latent fact program 可以在多数据集 QA gate 上实质改变 source-hidden decoding。这正是项目要寻找的 memory behavior：不是 prompt 中的检索文本，不是 answer-token SFT，而是改变 decoder 事实行为的 model-side latent state。
+
+\noindent\textbf{仍缺什么。}
+更准确的结论是：interface 在 controlled coverage 下有效，但 writing 和 consolidation 仍困难。target-initialized state 证明 Qwen 可以把选中的 latent prefix 当作 fact program 使用。source-gap token-position diagnostic 说明 raw source text 可以恢复相当多的 value signal，而不直接读取保存的 \texttt{target\_text} 字段。但 learned source writers 失败，说明系统还不会把任意 raw Wiki windows 转成可靠 latent programs。
+
+\noindent\textbf{为什么 merge failure 有意义。}
+merge 失败不是单纯令人失望，而是有信息量。如果 ALPM 只是给短答案加一个 vocabulary bias，那么用 output adapter 匹配 teacher logits 应保留更多 teacher-only hits。实际结果相反，adapter 丢失了多数 ALPM 有帮助的 rows。这提示有用 memory behavior 来自 selected prefix 与 prompt 的自回归交互，而不是单步 answer boost。
+
+\section{局限}
+
+第一点局限是 coverage-control setting。Formal QA rows 和 answer aliases 被离线用于构造高 answer coverage 的 source bank。这可以作为 interface stress test，但不是严格 question-independent raw-Wiki learning。更强的 claim 需要在没有 evaluation-question coverage selection 的 raw Wiki windows 上训练 writer。
+
+第二点局限是 value construction。Target-token initialization 是强 control，但给 memory value 直接访问 answer span。source-gap diagnostic 更干净，但仍来自 masked-span construction 的规则抽取。失败的 learned writers 表明真正 amortized source writer 仍未完成。
+
+第三点局限是 consolidation。当前 memory 是 soft-prefix state，不是已合并的 backbone knowledge。Output adapters 和 module LoRA deltas 都没有保留 memory-on teacher。未来工作需要通过更丰富的 token- 和 layer-level interfaces 蒸馏 selected ALPM trajectories，同时保持 slot locality，并避免 answer-copy SFT。
+
+\section{结论}
+
+本文实现并分析了 ALPM，一种面向 source-hidden factual recall 的 addressed latent fact-program memory 原型。在 coverage-control 设置下，ALPM 将冻结 Qwen decoder 从 $620/1792$ 提升到 $739$--$742/1792$，且主 memory result 在 decode 时不暴露源文本、不依赖 QA-answer SFT。该结果是有意义的 decoder-facing memory-interface 信号，也在 RAG-style external memory 与 parameter-side LLM memory 之间提供了有用桥梁。同时，本项目还不是完成的 memory-writing system。剩余研究问题很清楚：学习 question-independent raw-source writer，改善自然问题寻址，并在不丢失 locality 或 provenance 的前提下，将有用的 memory-on behavior 合并到 backbone-side 参数中。
+
+{\small
+\bibliographystyle{ieeenat_fullname}
+\bibliography{main}
+}
+
+\end{document}
